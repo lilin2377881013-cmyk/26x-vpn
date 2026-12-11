@@ -119,3 +119,9 @@ When deploying the Next.js standalone directory, create `.next/cache` and assign
 it to the service account before restarting: the existing hardened systemd unit
 requires that directory for its writable-path namespace. Do not weaken the unit
 to work around a missing deployment directory.
+
+### Telegram 支付通知
+
+迁移 026 将确认收款和会员开通记录在同一笔数据库事务内，每笔订单的每种通知独立去重。支付商取号失败立即入队。官网支付链接生成后 90 秒仍未观察到打开请求，会产生“打开未确认”通知。已跳转到支付商后，用户可返回官网收银台反馈支付页打不开。每 30 秒探测官网套餐 API，连续两次失败及随后恢复时分别通知。
+
+发送端使用下载机器人现有的私聊。以机器人的服务身份执行 `bot.py pair-payments`，把一次性链接交给收件人，24 小时内在私聊点击开始。服务开启 `PAYMENT_ALERTS_ENABLED=1`，并通过 libpq 的 `PGHOST`、`PGDATABASE`、`PGUSER`、`PGPASSFILE` 连接支付库。专用角色只需对 `payment_alerts` 的 SELECT 和 UPDATE(sent_at) 权限。发送失败时保留队列并退避重试。Telegram 已收到而服务在记录回执前中断时，同一订单可能补发一次。

@@ -13,8 +13,11 @@ func TestCashierRedirect(t *testing.T) {
 	s := &server{cfg: config{payment: g}}
 	expires := time.Now().Add(time.Minute).UnixMilli()
 	address := cashier + "/order/123"
-	entry := g.checkoutURL(address, expires)
-	if !validPaymentURL(entry) || g.checkoutURL("http://other.example/order", expires) != "" {
+	entry := g.checkoutURL(address, expires, "")
+	if tracksCashierArrival(entry, "order1") || !tracksCashierArrival(g.checkoutURL(address, expires, "order1"), "order1") {
+		t.Fatal("only order-aware cashier links can acknowledge an arrival")
+	}
+	if !validPaymentURL(entry) || g.checkoutURL("http://other.example/order", expires, "") != "" {
 		t.Fatal("wrong cashier URL validation")
 	}
 	for _, test := range []struct {
@@ -23,7 +26,7 @@ func TestCashierRedirect(t *testing.T) {
 	}{
 		{entry, http.StatusFound},
 		{entry + "x", http.StatusBadRequest},
-		{g.checkoutURL(address, time.Now().Add(-time.Minute).UnixMilli()), http.StatusGone},
+		{g.checkoutURL(address, time.Now().Add(-time.Minute).UnixMilli(), ""), http.StatusGone},
 	} {
 		result := httptest.NewRecorder()
 		s.paymentCashier(result, httptest.NewRequest(http.MethodGet, test.link, nil))

@@ -15,6 +15,7 @@ const paymentRedirectPath = "/api/v1/payments/juliang/cashier"
 type cashierTicket struct {
 	Address string `json:"url"`
 	Expires int64  `json:"expires"`
+	Order   string `json:"order,omitempty"`
 }
 
 func (g *paymentGateway) allowedCashier(address string) bool {
@@ -29,14 +30,21 @@ func (g *paymentGateway) cashierSignature(ticket string) []byte {
 	return mac.Sum(nil)
 }
 
-func (g *paymentGateway) checkoutURL(address string, expires int64) string {
-	if validPaymentURL(address) {
-		return address
+func tracksCashierArrival(address, order string) bool {
+	u, err := url.Parse(address)
+	if err != nil || u.Path != paymentRedirectPath || order == "" {
+		return false
 	}
-	if !g.allowedCashier(address) {
+	var details cashierTicket
+	raw, err := base64.RawURLEncoding.DecodeString(u.Query().Get("ticket"))
+	return err == nil && json.Unmarshal(raw, &details) == nil && details.Order == order
+}
+
+func (g *paymentGateway) checkoutURL(address string, expires int64, order string) string {
+	if !validPaymentURL(address) && !g.allowedCashier(address) {
 		return ""
 	}
-	payload, _ := json.Marshal(cashierTicket{Address: address, Expires: expires})
+	payload, _ := json.Marshal(cashierTicket{Address: address, Expires: expires, Order: order})
 	ticket := base64.RawURLEncoding.EncodeToString(payload)
 	signature := base64.RawURLEncoding.EncodeToString(g.cashierSignature(ticket))
 	redirect, _ := url.Parse(g.notifyURL)
@@ -61,15 +69,17 @@ func (s *server) paymentCashier(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(ticket)
 	var details cashierTicket
-	if err != nil || json.Unmarshal(raw, &details) != nil || !g.allowedCashier(details.Address) {
+	if err != nil || json.Unmarshal(raw, &details) != nil || !(g.allowedCashier(details.Address) || (details.Order != "" && validPaymentURL(details.Address))) {
 		http.Error(w, "Invalid payment link", http.StatusBadRequest)
 		return
 	}
 	if details.Expires <= time.Now().UnixMilli() {
+		s.paymentAlert(details.Order, "link_expired", "alipay", "用户打开支付宝跳转入口时，支付链接已过期。", 0)
 		http.Error(w, "支付链接已过期，请返回 26x 重新下单", http.StatusGone)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	s.observedCashier(details.Order, "handoff")
 	http.Redirect(w, r, details.Address, http.StatusFound)
 }

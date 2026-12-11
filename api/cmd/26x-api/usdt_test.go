@@ -367,8 +367,18 @@ func TestUSDTCheckoutMonitorAndReplay(t *testing.T) {
 	}
 	gateway.maintenance = false
 	c := makeOrder(user("payer-alipay"))
-	if w := choose(c, "alipay"); w.Code != 303 || w.Header().Get("Location") != "https://cashier.test/alipay" {
+	if w := choose(c, "alipay"); w.Code != 303 || !strings.HasPrefix(w.Header().Get("Location"), "https://cashier.test"+paymentRedirectPath+"?") {
 		t.Fatalf("alipay broken: %d %s", w.Code, w.Body.String())
+	} else {
+		jump := httptest.NewRecorder()
+		s.routes().ServeHTTP(jump, httptest.NewRequest("GET", w.Header().Get("Location"), nil))
+		if jump.Code != 302 || jump.Header().Get("Location") != "https://cashier.test/alipay" {
+			t.Fatal("cashier handoff did not reach provider")
+		}
+		var observed bool
+		if err := db.QueryRow("select dismissed from payment_alerts where order_no=$1 and kind='handoff'", c.number).Scan(&observed); err != nil || !observed {
+			t.Fatal("cashier arrival was not recorded", err)
+		}
 	}
 	if alipayCalls.Load() != 1 {
 		t.Fatal("unexpected provider orders", alipayCalls.Load())
@@ -408,6 +418,13 @@ func TestUSDTCheckoutMonitorAndReplay(t *testing.T) {
 	alipayFail.Store(true)
 	if w := choose(d, "alipay"); w.Code != 502 {
 		t.Fatal("expected provider failure", w.Code)
+	}
+	var alertCount int
+	if err := db.QueryRow("select count(*) from payment_alerts where order_no=$1 and kind='code' and ready_at<=now() and not dismissed", d.number).Scan(&alertCount); err != nil || alertCount != 1 {
+		t.Fatal("failed init did not queue immediate alert", err)
+	}
+	if err := db.QueryRow("select count(*) from payment_alerts where order_no=$1 and kind='paid' and channel='usdt' and usdt_units=$2", a.number, a.units).Scan(&alertCount); err != nil || alertCount != 1 {
+		t.Fatal("missing or duplicate USDT settlement alert", err)
 	}
 	if w := choose(d, "usdt"); w.Code != 409 {
 		t.Fatal("provider timeout reopened another channel", w.Code)

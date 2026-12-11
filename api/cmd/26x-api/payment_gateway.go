@@ -150,11 +150,15 @@ func (g *paymentGateway) request(ctx context.Context, method, path, order string
 	var envelope struct {
 		Code json.Number  `json:"code"`
 		Data gatewayOrder `json:"data"`
+		Msg  string       `json:"msg"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&envelope); err != nil {
 		return result, fmt.Errorf("payment gateway response HTTP %d could not be decoded", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK || envelope.Code.String() != "200" {
+		if strings.Contains(envelope.Msg, "通道已关闭") {
+			return result, fmt.Errorf("支付商已关闭通道 %s（返回码 %s）", g.product, envelope.Code)
+		}
 		return result, fmt.Errorf("payment gateway rejected request (HTTP %d, code %q)", resp.StatusCode, envelope.Code.String())
 	}
 	return envelope.Data, nil

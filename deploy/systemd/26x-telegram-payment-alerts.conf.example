@@ -1,0 +1,12 @@
+[Service]
+LoadCredential=payment-pgpass:/etc/26x/payment-alerts.pgpass
+RuntimeDirectory=26x-telegram-payment
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/install -m 0600 %d/payment-pgpass %t/26x-telegram-payment/pgpass
+Environment=PAYMENT_ALERTS_ENABLED=1
+Environment=PGHOST=127.0.0.1
+Environment=PGPORT=5432
+Environment=PGDATABASE=26x_control
+Environment=PGUSER=payment_telegram_notifier
+Environment=PGPASSFILE=%t/26x-telegram-payment/pgpass
+Environment=PGCONNECT_TIMEOUT=4

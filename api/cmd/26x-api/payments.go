@@ -70,13 +70,15 @@ func (s *server) checkout(w http.ResponseWriter, r *http.Request) {
 	provider, err := g.request(ctx, http.MethodPost, "init", orderNo, amount)
 	if err != nil {
 		s.logger.Warn("payment init failed", "order", orderNo, "error", err)
+		s.paymentAlert(orderNo, "code", "alipay", "未取得支付宝通道单号。"+err.Error(), 0)
 		writeError(w, http.StatusBadGateway, "checkout_failed", "无法打开支付页面，请稍后重试")
 		return
 	}
-	payURL := g.checkoutURL(provider.URL.PayURL, provider.URL.Expire)
+	payURL := g.checkoutURL(provider.URL.PayURL, provider.URL.Expire, orderNo)
 	if !g.matches(provider, orderNo, g.product, amount) || provider.Status != "PROCESSING" ||
 		payURL == "" || provider.URL.Expire <= time.Now().UnixMilli() {
 		s.logger.Warn("unexpected payment init response", "order", orderNo)
+		s.paymentAlert(orderNo, "code", "alipay", "支付商返回的单号、金额、状态或收银台链接校验失败。", 0)
 		writeError(w, http.StatusBadGateway, "checkout_failed", "支付链接不可用")
 		return
 	}
@@ -93,6 +95,7 @@ func (s *server) checkout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "checkout_failed", "无法保存订单")
 		return
 	}
+	s.awaitHandoff(orderNo, "alipay")
 	writeJSON(w, http.StatusCreated, map[string]any{"orderNo": orderNo, "payUrl": payURL,
 		"expiresAt": time.UnixMilli(provider.URL.Expire).UTC().Format(time.RFC3339)})
 }

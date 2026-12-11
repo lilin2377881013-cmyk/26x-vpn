@@ -156,6 +156,12 @@ func (s *server) cashierPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := cashierTemplate.Execute(w, data); err != nil {
 		s.logger.Error("cashier render", "error", err)
+		s.paymentAlert(o.number, "render", o.channel, "官网收银台未能完整显示。", 0)
+		return
+	}
+	s.observedCashier(o.number, "open")
+	if o.channel == "usdt" {
+		s.observedCashier(o.number, "handoff")
 	}
 }
 func (s *server) selectCashier(w http.ResponseWriter, r *http.Request) {
@@ -175,6 +181,12 @@ func (s *server) selectCashier(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	method := r.PathValue("method")
+	if method == "report" && o.channel == "alipay" && !o.paid.Valid && time.Now().Before(o.expires) {
+		s.paymentAlert(o.number, "reported", "alipay", "用户在官网收银台反馈支付宝支付页无法打开。", 0)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("已收到你的反馈，请返回 26x 稍后重试。"))
+		return
+	}
 	if method != "alipay" && method != "usdt" {
 		http.NotFound(w, r)
 		return
@@ -215,6 +227,7 @@ func (s *server) selectCashier(w http.ResponseWriter, r *http.Request) {
 			}
 			if err = s.allocateUSDTInvoice(r.Context(), tx, o, quote); err != nil {
 				s.logger.Warn("USDT allocation unavailable", "error", err)
+				s.paymentAlert(o.number, "usdt_invoice", "usdt", "无法生成 USDT 金额或识别码，请检查链上查账和可用尾号。", 0)
 				http.Error(w, "USDT payments temporarily unavailable; try later", 503)
 				return
 			}
@@ -258,12 +271,14 @@ func (s *server) selectCashier(w http.ResponseWriter, r *http.Request) {
 		if !o.cashier.Valid {
 			provider, e := pg.request(r.Context(), http.MethodPost, "init", o.number, o.cents)
 			if e != nil {
+				s.paymentAlert(o.number, "code", "alipay", "未取得支付宝通道单号。"+e.Error(), 0)
 				http.Error(w, "Alipay unavailable; retry this order", 502)
 				return
 			}
-			address := pg.checkoutURL(provider.URL.PayURL, provider.URL.Expire)
+			address := pg.checkoutURL(provider.URL.PayURL, provider.URL.Expire, o.number)
 			if !pg.matches(provider, o.number, pg.product, o.cents) || provider.Status != "PROCESSING" || address == "" || provider.URL.Expire <= time.Now().UnixMilli() {
 				http.Error(w, "Invalid cashier response", 502)
+				s.paymentAlert(o.number, "code", "alipay", "支付商返回的单号、金额、状态或收银台链接校验失败。", 0)
 				return
 			}
 			_, err = tx.ExecContext(r.Context(), `UPDATE payment_orders SET payment_channel='alipay',product=$2,provider_order_no=$3,cashier_url=$4 WHERE order_no=$1`, o.number, pg.product, provider.Serial, address)
@@ -279,8 +294,12 @@ func (s *server) selectCashier(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if method == "alipay" {
+		if tracksCashierArrival(o.cashier.String, o.number) {
+			s.awaitHandoff(o.number, method)
+		}
 		http.Redirect(w, r, o.cashier.String, 303)
 	} else {
+		s.awaitHandoff(o.number, method)
 		http.Redirect(w, r, cashierPath+r.PathValue("token"), 303)
 	}
 }

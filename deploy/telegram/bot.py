@@ -79,6 +79,26 @@ def save_setting(db, key, value):
     db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, str(value)))
 
 
+def payment_pair_link(db):
+    code = secrets.token_urlsafe(24)
+    with db:
+        save_setting(db, "pay_pair_hash", hashlib.sha256(code.encode()).hexdigest())
+        save_setting(db, "pay_pair_expires", int(time.time()) + 86400)
+    return f"https://t.me/{BOT}?start=pay_{code}"
+
+
+def bind_payment_chat(db, chat, code):
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    with db:
+        used = db.execute("""DELETE FROM settings WHERE key='pay_pair_hash' AND value=?
+                           AND (SELECT CAST(value AS INTEGER) FROM settings
+                                WHERE key='pay_pair_expires') > ?""", (digest, int(time.time())))
+        if used.rowcount != 1:
+            return
+        save_setting(db, "pay_chat", chat)
+    telegram("sendMessage", {"chat_id": chat, "text": "26x 支付通知已绑定到这个私聊。通道异常和确认到账时，你会在这里收到消息。"})
+
+
 class TelegramError(Exception):
     def __init__(self, method, code, delay=0):
         super().__init__(f"Telegram {method} returned {code}")
@@ -285,6 +305,9 @@ def handle(db, update):
             return
         if action == "start" and len(words) == 2:
             source = words[1]
+            if source.startswith("pay_"):
+                bind_payment_chat(db, chat, source[4:])
+                return
             if source.startswith("upload_"):
                 pair_upload(db, chat, source.removeprefix("upload_"))
                 return
@@ -374,6 +397,11 @@ def run(db):
             raise ValueError("Configured token belongs to a different bot")
         httpd = ThreadingHTTPServer(("127.0.0.1",int(os.environ.get("TELEGRAM_STATS_PORT","8796"))),Stats)
         threading.Thread(target=httpd.serve_forever,daemon=True).start()
+        if os.environ.get("PAYMENT_ALERTS_ENABLED") == "1":
+            import payment_alerts
+            for worker in (payment_alerts.run, payment_alerts.monitor_entry):
+                threading.Thread(target=worker, args=(lambda: sqlite3.connect(STATE/"assistant.sqlite3"), setting, telegram),
+                                 name=worker.__name__, daemon=True).start()
         while True:
             try:
                 offset = int(setting(db,"offset","0"))
@@ -401,6 +429,7 @@ if __name__ == "__main__":
     sub.add_parser("run")
     sub.add_parser("profile")
     sub.add_parser("pair-imports")
+    sub.add_parser("pair-payments")
     seed=sub.add_parser("prepare-release")
     seed.add_argument("platform",choices=["android","macos","windows"])
     seed.add_argument("file",type=Path)
@@ -411,6 +440,8 @@ if __name__ == "__main__":
             run(connection)
         elif opts.command=="pair-imports":
             print(batch_code(connection))
+        elif opts.command=="pair-payments":
+            print(payment_pair_link(connection))
         elif opts.command=="profile":
             if telegram("getMe", {})["username"].lower() != BOT.lower():
                 raise ValueError("Token belongs to a different bot")

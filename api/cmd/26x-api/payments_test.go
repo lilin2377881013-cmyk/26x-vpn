@@ -140,6 +140,10 @@ func TestPaymentCheckoutAndNotification(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	var alerts int
+	if err := db.QueryRow(`SELECT count(*) FROM payment_alerts WHERE order_no=$1 AND channel='alipay' AND kind='paid' AND amount_cents=3600 AND NOT dismissed`, response.OrderNo).Scan(&alerts); err != nil || alerts != 1 {
+		t.Fatalf("expected one confirmed Alipay notice after four callbacks, got %d, error %v", alerts, err)
+	}
 	var subscriptions int
 	if err := db.QueryRow(`SELECT count(*) FROM subscriptions s JOIN plans p ON p.id=s.plan_id
 	WHERE s.user_id=$1 AND p.code='paid-test' AND s.status='active' AND s.starts_at<=now()

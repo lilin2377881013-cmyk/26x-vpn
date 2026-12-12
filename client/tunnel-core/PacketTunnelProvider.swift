@@ -4,7 +4,11 @@ import LibXray
 import NetworkExtension
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-  private let queue = DispatchQueue(label: "com.26xvpn.client.tunnel")
+  // macOS can reuse the extension process for successive provider instances.
+  // LibXray owns one core per process, so ownership and callbacks share one queue.
+  private static let lifecycleQueue = DispatchQueue(label: "com.26xvpn.client.tunnel")
+  private static weak var owner: PacketTunnelProvider?
+  private var queue: DispatchQueue { Self.lifecycleQueue }
   private var bridge: PacketBridge?
   private var startup: ((Error?) -> Void)?
   private var generation = 0
@@ -16,10 +20,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   ) {
     let xrayJson = options?["xrayJson"] as? String
     queue.async {
-      guard self.startup == nil, self.bridge == nil else {
+      guard Self.owner == nil, self.startup == nil, self.bridge == nil else {
         completionHandler(self.tunnelError(1001, "VPN 隧道正在运行。"))
         return
       }
+      Self.owner = self
       self.generation += 1
       let generation = self.generation
       self.startup = completionHandler
@@ -28,6 +33,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           throw self.tunnelError(1001, "VPN 配置缺失。")
         }
         let (config, address) = try self.prepareConfig(xrayJson)
+        // A detached provider may have disappeared without receiving stopTunnel.
+        // stopXray is idempotent and no other provider owns the core here.
+        _ = try self.invoke("stopXray")
         try self.checkOutbound(config)
         let network = try self.networkSettings(address: address)
         self.setTunnelNetworkSettings(network) { error in
@@ -199,6 +207,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       if self.startup != nil {
         self.failStart(error)
       } else {
+        self.generation += 1
+        self.stopCore()
+        if Self.owner === self { Self.owner = nil }
         self.cancelTunnelWithError(error)
       }
     }
@@ -253,14 +264,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private func finishStart(_ error: Error?) {
     let completion = startup
     startup = nil
+    if error != nil && Self.owner === self { Self.owner = nil }
     completion?(error)
   }
 
   private func stopCore() {
-    if coreStarted {
+    if coreStarted && Self.owner === self {
       _ = try? invoke("stopXray")
-      coreStarted = false
     }
+    coreStarted = false
     bridge?.stop()
     bridge = nil
   }
@@ -362,6 +374,8 @@ private final class PacketBridge {
     reader.cancel()
     _ = close(engineDescriptor)
   }
+
+  deinit { stop() }
 
   private func readFromFlow() {
     flow.readPackets { [weak self] packets, protocols in

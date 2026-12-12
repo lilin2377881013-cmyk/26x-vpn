@@ -156,6 +156,10 @@ Migration 013 sets all existing accounts and the default to 20 Mbps (2.5 MB/s). 
 setting is an aggregate rate in Mbps, with an empty value meaning unlimited.
 These two bandwidth values are stored as desired settings. The node operator
 must apply them to the actual VPN traffic before they affect throughput.
+During an active 15-minute registration trial, both account-level limits are
+waived. Usage is still metered. The regional provisioner publishes the unlimited
+bandwidth rule before activating a trial credential. An active paid subscription
+takes precedence and uses the account's configured limits.
 Existing nodes without a collector writing daily totals cannot enforce quotas
 based on measured usage. Older leases without an assigned endpoint do not
 check a node quota.

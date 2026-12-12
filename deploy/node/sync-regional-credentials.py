@@ -81,6 +81,9 @@ def main():
                 encrypted = bytes.fromhex(row["cipher"])
                 payload = json.loads(key.decrypt(encrypted[:12], encrypted[12:], aad))
             identifier = str(uuid.UUID(row["id"]))
+            if wanted and row["trial"] and row["status"] != "active":
+                subprocess.run(["bash", str(Path(__file__).with_name("publish-bandwidth.sh")), code, device],
+                               check=True, timeout=50)
             operation = f"python3 /usr/local/lib/26x/regional-device-user.py {int(row['port'])} {device}"
             subprocess.run(
                 ["sshpass", "-e", "ssh", "-T", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=yes",

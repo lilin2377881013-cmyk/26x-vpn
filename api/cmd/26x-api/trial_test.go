@@ -86,12 +86,21 @@ func TestRegistrationGrantsOneFixedTrial(t *testing.T) {
 		return call("POST", "/api/v1/me/devices", fmt.Sprintf(`{"platform":"macos","label":"test","installationToken":"%032d"}`, sequence), c, 201)["id"].(string)
 	}
 	device := enroll(cookies, 1)
+	if _, err := db.Exec(`UPDATE users SET monthly_quota_bytes=1, bandwidth_mbps=7 WHERE id=$1`, me["id"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO usage_daily(user_id,device_id,usage_day,bytes_down)
+		VALUES($1,$2,(now() AT TIME ZONE 'UTC')::date,1048576)`, me["id"], device); err != nil {
+		t.Fatal(err)
+	}
 	leasePath := "/api/v1/me/devices/" + device + "/connection-lease"
 	call("PUT", leasePath, `{"region":"JP"}`, cookies, 403)
 	l := call("PUT", leasePath, `{}`, cookies, 200)
 	if l["endpointId"] != endpoint {
 		t.Fatal("wrong regional trial assignment")
 	}
+	renewBody := fmt.Sprintf(`{"region":"HK","token":%q}`, l["token"])
+	call("PUT", leasePath, renewBody, cookies, 200)
 	nodes := call("GET", "/api/v1/nodes?deviceId="+device, "", cookies, 200)
 	if len(nodes["items"].([]any)) == 0 {
 		t.Fatal("missing trial node")
@@ -114,6 +123,40 @@ func TestRegistrationGrantsOneFixedTrial(t *testing.T) {
 	var count int
 	if err := db.QueryRow("SELECT count(*) FROM subscriptions WHERE user_id=$1", me["id"]).Scan(&count); err != nil || count != 1 {
 		t.Fatal("trial count", count, err)
+	}
+	if _, err := db.Exec(`INSERT INTO device_node_credentials(device_id,endpoint_id,credential_ciphertext,key_version,status,managed)
+		VALUES($1,$2,'test','v1','pending',true)`, device, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.ReadFile("../../../deploy/node/bandwidth-config.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBandwidth := func(want int) {
+		t.Helper()
+		var rate int
+		query := strings.TrimSuffix(strings.TrimSpace(strings.ReplaceAll(string(source), ":'node'", "'trial-fixture'")), ";")
+		err := db.QueryRow("SELECT (cfg->'users'->$1::text->>'mbps')::int FROM ("+query+") AS policy(cfg)", "26x-device-"+device).Scan(&rate)
+		if err != nil || rate != want {
+			t.Fatalf("device bandwidth = %d, want %d: %v", rate, want, err)
+		}
+	}
+	checkBandwidth(-1)
+	if _, err := db.Exec(`UPDATE device_node_credentials SET status='active' WHERE device_id=$1`, device); err != nil {
+		t.Fatal(err)
+	}
+	checkBandwidth(-1)
+	var paidID string
+	if err := db.QueryRow(`INSERT INTO subscriptions(user_id,plan_id,status,starts_at,ends_at)
+		SELECT $1,id,'active',now(),now()+interval '30 days' FROM plans WHERE code='standard-30d' RETURNING id`, me["id"]).Scan(&paidID); err != nil {
+		t.Fatal(err)
+	}
+	checkBandwidth(7)
+	if result := call("PUT", "/api/v1/me/devices/"+other+"/connection-lease", "{}", second, 403); result["error"].(map[string]any)["code"] != "traffic_quota_exceeded" {
+		t.Fatal("expected the paid account quota to apply", result["error"])
+	}
+	if _, err := db.Exec(`DELETE FROM subscriptions WHERE id=$1`, paidID); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE subscriptions SET starts_at=now()-interval '16 minutes',ends_at=now()-interval '1 minute' WHERE user_id=$1`, me["id"]); err != nil {
 		t.Fatal(err)

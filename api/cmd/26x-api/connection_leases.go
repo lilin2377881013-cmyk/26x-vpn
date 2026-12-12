@@ -81,22 +81,6 @@ func (s *server) acquireConnectionLease(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	var quotaAvailable bool
-	err = tx.QueryRowContext(ctx, `SELECT unrestricted OR monthly_quota_bytes IS NULL OR (
-		SELECT COALESCE(sum(bytes_up) + sum(bytes_down), 0) < monthly_quota_bytes
-		FROM usage_daily WHERE user_id=$1
-		AND usage_day >= date_trunc('month', now() AT TIME ZONE 'UTC')::date
-		AND usage_day <= (now() AT TIME ZONE 'UTC')::date
-	) FROM users WHERE id=$1`, user.id).Scan(&quotaAvailable)
-	if err != nil {
-		connectionLeaseError(w)
-		return
-	}
-	if !quotaAvailable {
-		writeError(w, http.StatusForbidden, "traffic_quota_exceeded", "本月流量额度已用完")
-		return
-	}
-
 	var validDevice bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL)`,
 		device, user.id).Scan(&validDevice)
@@ -132,6 +116,24 @@ func (s *server) acquireConnectionLease(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		input.Region = "HK"
+	}
+
+	if !trial && !unrestricted {
+		var quotaAvailable bool
+		err = tx.QueryRowContext(ctx, `SELECT monthly_quota_bytes IS NULL OR (
+		SELECT COALESCE(sum(bytes_up) + sum(bytes_down), 0) < monthly_quota_bytes
+		FROM usage_daily WHERE user_id=$1
+		AND usage_day >= date_trunc('month', now() AT TIME ZONE 'UTC')::date
+		AND usage_day <= (now() AT TIME ZONE 'UTC')::date
+	) FROM users WHERE id=$1`, user.id).Scan(&quotaAvailable)
+		if err != nil {
+			connectionLeaseError(w)
+			return
+		}
+		if !quotaAvailable {
+			writeError(w, http.StatusForbidden, "traffic_quota_exceeded", "本月流量额度已用完")
+			return
+		}
 	}
 
 	var token = input.Token

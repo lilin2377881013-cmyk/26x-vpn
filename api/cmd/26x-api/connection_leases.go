@@ -111,11 +111,20 @@ func (s *server) acquireConnectionLease(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if trial {
-		if input.Region != "" && input.Region != "HK" {
-			writeError(w, http.StatusForbidden, "trial_region", "试用使用香港线路")
+		var preferred sql.NullString
+		if err := tx.QueryRowContext(ctx, "SELECT preferred_trial_region()").Scan(&preferred); err != nil {
+			connectionLeaseError(w)
 			return
 		}
-		input.Region = "HK"
+		if input.Token == "" && !preferred.Valid {
+			writeError(w, http.StatusConflict, "region_unavailable", "试用线路暂不可用，请稍后重试")
+			return
+		}
+		if input.Region != "" && input.Region != "HK" && !(input.Region == "JP" && (input.Token != "" || preferred.String == "JP")) {
+			writeError(w, http.StatusForbidden, "trial_region", "试用线路由系统自动分配")
+			return
+		}
+		input.Region = preferred.String
 	}
 
 	if !trial && !unrestricted {
@@ -139,6 +148,8 @@ func (s *server) acquireConnectionLease(w http.ResponseWriter, r *http.Request) 
 	var token = input.Token
 	var expires time.Time
 	var endpoint sql.NullString
+	var assignedRegion sql.NullString
+	hongKongFallback := false
 	if token != "" {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(260008, hashtext(UPPER(n.region_code)))
 			FROM connection_leases l JOIN node_endpoints e ON e.id=l.endpoint_id
@@ -161,9 +172,11 @@ func (s *server) acquireConnectionLease(w http.ResponseWriter, r *http.Request) 
 				SELECT 1 FROM node_endpoints e JOIN nodes n ON n.id=e.node_id
 				WHERE e.id=connection_leases.endpoint_id AND e.enabled AND n.status IN ('online','degraded')
 				AND node_monthly_quota_available(n.id,n.monthly_quota_bytes)
-				AND (NOT $7 OR (n.code<>'hk-01' AND UPPER(n.region_code)='HK'))
+				AND NOT EXISTS (SELECT 1 FROM trial_endpoint_health h WHERE h.endpoint_id=e.id AND h.consecutive_failures=2)
+				AND (NOT $7 OR e.id IN (SELECT endpoint_id FROM available_trial_endpoints))
 			))
-			RETURNING expires_at, endpoint_id::text`, device, user.id, hash[:], int(connectionLeaseLifetime.Seconds()), limit, subscriptionEnd, trial).Scan(&expires, &endpoint)
+			RETURNING expires_at, endpoint_id::text,
+				(SELECT upper(n.region_code) FROM node_endpoints e JOIN nodes n ON n.id=e.node_id WHERE e.id=connection_leases.endpoint_id)`, device, user.id, hash[:], int(connectionLeaseLifetime.Seconds()), limit, subscriptionEnd, trial).Scan(&expires, &endpoint, &assignedRegion)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusConflict, "connection_lease_expired", "Reconnect to renew VPN access")
 			return
@@ -209,11 +222,26 @@ func (s *server) acquireConnectionLease(w http.ResponseWriter, r *http.Request) 
 			if s.cfg.managedVLESS != nil && s.cfg.managedVLESS.trialOnly {
 				trialOnlyEndpoint = s.cfg.managedVLESS.endpoint
 			}
+			if !trial && input.Region == "HK" {
+				err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
+					SELECT 1 FROM nodes n JOIN node_endpoints e ON e.node_id=n.id
+					WHERE upper(n.region_code)='HK' AND n.status IN ('online','degraded') AND e.enabled
+					AND ($1::uuid IS NULL OR e.id<>$1) AND node_monthly_quota_available(n.id,n.monthly_quota_bytes)
+					AND NOT EXISTS (SELECT 1 FROM trial_endpoint_health h WHERE h.endpoint_id=e.id AND h.consecutive_failures=2)
+				)`, trialOnlyEndpoint).Scan(&hongKongFallback)
+				if err != nil {
+					connectionLeaseError(w)
+					return
+				}
+				if hongKongFallback {
+					input.Region = "JP"
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(260008, hashtext($1))`, input.Region); err != nil {
 				connectionLeaseError(w)
 				return
 			}
-			err = tx.QueryRowContext(ctx, `SELECT e.id::text
+			err = tx.QueryRowContext(ctx, `SELECT e.id::text, upper(n.region_code)
 				FROM nodes n JOIN node_endpoints e ON e.node_id=n.id AND e.enabled
 				LEFT JOIN device_node_credentials c ON c.endpoint_id=e.id AND c.device_id=$1
 					AND c.status='active' AND c.revoked_at IS NULL
@@ -225,13 +253,14 @@ func (s *server) acquireConnectionLease(w http.ResponseWriter, r *http.Request) 
 					WHERE le.node_id=n.id AND l.expires_at > clock_timestamp()
 				) load
 				WHERE ($4::uuid IS NULL OR e.id<>$4)
-					AND ($5 OR c.device_id IS NOT NULL)
-					AND (NOT $5 OR (n.code<>'hk-01' AND e.protocol='vless_reality'))
+					AND ($5 OR c.device_id IS NOT NULL OR ($6 AND e.protocol='vless_reality'))
+					AND (NOT $5 OR e.id IN (SELECT endpoint_id FROM available_trial_endpoints))
 					AND UPPER(n.region_code)=$2 AND n.status IN ('online','degraded')
 					AND node_monthly_quota_available(n.id,n.monthly_quota_bytes)
+					AND NOT EXISTS (SELECT 1 FROM trial_endpoint_health h WHERE h.endpoint_id=e.id AND h.consecutive_failures=2)
 					AND (load.has_user OR n.capacity_limit IS NULL OR load.seats < n.capacity_limit)
 				ORDER BY CASE WHEN n.status='online' THEN 0 ELSE 1 END,
-					load.seats, load.connections, load.has_user DESC, n.code, e.id LIMIT 1`, device, input.Region, user.id, trialOnlyEndpoint, trial).Scan(&endpoint)
+					load.seats, load.connections, load.has_user DESC, n.code, e.id LIMIT 1`, device, input.Region, user.id, trialOnlyEndpoint, trial, hongKongFallback).Scan(&endpoint, &assignedRegion)
 			if errors.Is(err, sql.ErrNoRows) {
 				writeError(w, http.StatusConflict, "region_unavailable", "No server in this region has space and an active device credential")
 				return
@@ -281,6 +310,7 @@ func (s *server) acquireConnectionLease(w http.ResponseWriter, r *http.Request) 
 		"token": token, "expiresAt": expires.UTC().Format(time.RFC3339),
 		"validForSeconds": max(1, int(time.Until(expires).Seconds())),
 		"endpointId":      nullableString(endpoint),
+		"assignedRegion":  nullableString(assignedRegion),
 	})
 }
 

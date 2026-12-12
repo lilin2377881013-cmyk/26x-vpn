@@ -64,7 +64,7 @@ func (s *server) syncManagedCredentials(ctx context.Context) {
 const eligibleDevice = `d.revoked_at IS NULL AND u.status = 'active'
 	AND e.enabled AND n.status IN ('online', 'degraded')
 	AND (NOT EXISTS (SELECT 1 FROM active_trial_users t WHERE t.user_id=u.id) OR
-		(UPPER(n.region_code)='HK' AND n.code<>'hk-01' AND EXISTS (
+		(e.id IN (SELECT endpoint_id FROM available_trial_endpoints) AND EXISTS (
 			SELECT 1 FROM connection_leases l WHERE l.device_id=d.id AND l.endpoint_id=e.id AND l.expires_at>now()
 		)))
 	AND EXISTS (

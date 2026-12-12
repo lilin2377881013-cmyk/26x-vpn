@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for new regional VPN connection leases
+
+[Timer]
+OnBootSec=3s
+OnUnitInactiveSec=1s
+AccuracySec=250ms
+
+[Install]
+WantedBy=timers.target

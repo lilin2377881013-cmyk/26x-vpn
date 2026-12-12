@@ -1692,6 +1692,8 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       if (widget.tunnel.current.state != TunnelState.connected) {
         await _releaseLease();
+      } else if (mounted) {
+        setState(() => _selectedNode = node);
       }
     } on TimeoutException {
       if (mounted) setState(() => _message = '等待 VPN 断开超时，请稍后重试。');

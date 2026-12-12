@@ -24,12 +24,18 @@ def main():
     txt = Path("/etc/26x/api.env").read_text()
     key = AESGCM(base64.b64decode(re.search(r"^CREDENTIAL_ENCRYPTION_KEY=(\S+)$", txt, re.M).group(1)))
     state = Path("/opt/26x-node/state")
+    priority = "coalesce(lease.expires_at>now(),false) AND (c.id IS NULL OR c.status IN ('pending','revoked'))"
+    queue = "TRUE"
+    if sys.argv[1:] == ["--lease-starts"]:
+        queue = priority
+    elif os.environ.get("REGIONAL_PRIORITY_WORKER") == "1":
+        queue = f"NOT ({priority})"
     eligible = """d.revoked_at IS NULL AND u.status='active'
         AND e.enabled AND n.status IN ('online','degraded') AND EXISTS (
             SELECT 1 FROM subscriptions s WHERE s.user_id=u.id AND s.status='active'
             AND s.starts_at<=now() AND (s.ends_at IS NULL OR s.ends_at>now())
         ) AND (NOT EXISTS (SELECT 1 FROM active_trial_users t WHERE t.user_id=u.id)
-               OR (UPPER(n.region_code)='HK' AND lease.expires_at>now()))"""
+               OR (e.id IN (SELECT endpoint_id FROM available_trial_endpoints) AND lease.expires_at>now()))"""
     rows = json.loads(sql(f"""
         SELECT COALESCE(json_agg(selection),'[]') FROM (
             SELECT n.code, e.port, e.id AS endpoint, d.id AS device, c.id AS id, c.status,
@@ -40,6 +46,9 @@ def main():
             LEFT JOIN device_node_credentials c ON c.device_id=d.id AND c.endpoint_id=e.id
             LEFT JOIN connection_leases lease ON lease.device_id=d.id AND lease.endpoint_id=e.id
             WHERE e.protocol='vless_reality' AND n.code<>'hk-01'
+            AND ({queue})
+            AND (c.status IN ('active','revoking','pending') OR NOT EXISTS (
+                SELECT 1 FROM trial_endpoint_health h WHERE h.endpoint_id=e.id AND h.consecutive_failures=2))
             AND (
                 ((c.id IS NULL OR c.managed AND c.status='revoked') AND ({eligible}))
                 OR (c.managed AND c.status IN ('pending','active','revoking') AND c.reconcile_after<=now())
@@ -49,9 +58,10 @@ def main():
         ) selection;
     """))
     failures = 0
+    unreachable = set()
     for row in rows:
         code = row["code"]
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,47}", code):
+        if code in unreachable or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,47}", code):
             continue
         device, endpoint = str(uuid.UUID(row["device"])), str(uuid.UUID(row["endpoint"]))
         aad = f"26x/node-credential/v1/{device}/{endpoint}".encode()
@@ -101,8 +111,10 @@ def main():
                     reconcile_after={reconcile_at}
                     WHERE id='{identifier}' AND managed
                       AND (status<>'revoking' OR '{status}'='revoked');""")
-        except (OSError, KeyError, ValueError, InvalidTag, subprocess.SubprocessError):
+        except (OSError, KeyError, ValueError, InvalidTag, subprocess.SubprocessError) as err:
             failures += 1
+            if isinstance(err, subprocess.TimeoutExpired) or isinstance(err, subprocess.CalledProcessError) and err.returncode == 255:
+                unreachable.add(code)
             if row["id"]:
                 identifier = str(uuid.UUID(row["id"]))
                 sql(f"UPDATE device_node_credentials SET reconcile_after=now()+interval '30 seconds' WHERE id='{identifier}' AND managed;")

@@ -110,6 +110,47 @@ func TestRegistrationGrantsOneFixedTrial(t *testing.T) {
 			t.Fatal("trial has non-HK endpoint")
 		}
 	}
+	var japan string
+	if err := db.QueryRow(`WITH jp AS (INSERT INTO nodes(code,name,region_code,status)
+		VALUES('jp-trial-fixture','Japan fixture','JP','online') RETURNING id)
+		INSERT INTO node_endpoints(node_id,protocol,host,port,transport)
+		SELECT id,'vless_reality','jp-fixture.invalid',8443,'tcp' FROM jp RETURNING id`).Scan(&japan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO trial_endpoint_health VALUES($1,2,now())`, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	available := call("GET", "/api/v1/nodes?deviceId="+device, "", cookies, 200)["items"].([]any)
+	if len(available) != 1 || available[0].(map[string]any)["region"] != "JP" {
+		t.Fatal("Japanese fallback must expose its actual region")
+	}
+	call("PUT", leasePath, renewBody, cookies, 409)
+	jpLease := call("PUT", leasePath, `{"region":"HK"}`, cookies, 200)
+	if jpLease["endpointId"] != japan {
+		t.Fatal("an installed client's HK request did not fail over")
+	}
+	if _, err := db.Exec(`UPDATE trial_endpoint_health SET consecutive_failures=0 WHERE endpoint_id=$1`, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	renewed := call("PUT", leasePath, fmt.Sprintf(`{"token":%q}`, jpLease["token"]), cookies, 200)
+	if renewed["endpointId"] != japan || call("PUT", leasePath, "{}", cookies, 200)["endpointId"] != endpoint {
+		t.Fatal("expected existing JP session to stay on JP and new session to prefer HK")
+	}
+	if _, err := db.Exec(`UPDATE nodes SET monthly_quota_bytes=1 WHERE code='trial-fixture';
+		INSERT INTO node_usage_daily(node_id,usage_day,bytes_up,bytes_down)
+		SELECT id,(now() AT TIME ZONE 'UTC')::date,0,2 FROM nodes WHERE code='trial-fixture'`); err != nil {
+		t.Fatal(err)
+	}
+	if call("PUT", leasePath, "{}", cookies, 200)["endpointId"] != japan {
+		t.Fatal("expected a quota-exhausted HK node to fail over to JP")
+	}
+	if _, err := db.Exec(`INSERT INTO trial_endpoint_health VALUES($1,2,now())`, japan); err != nil {
+		t.Fatal(err)
+	}
+	call("PUT", leasePath, "{}", cookies, 409)
+	if _, err := db.Exec(`UPDATE trial_endpoint_health SET consecutive_failures=0 WHERE endpoint_id=$1`, japan); err != nil {
+		t.Fatal(err)
+	}
 	call("POST", "/api/v1/auth/register", details, nil, 409)
 	second := call("POST", "/api/v1/auth/session", details, nil, 201)["cookies"].([]*http.Cookie)
 	other := enroll(second, 2)
@@ -154,6 +195,30 @@ func TestRegistrationGrantsOneFixedTrial(t *testing.T) {
 	checkBandwidth(7)
 	if result := call("PUT", "/api/v1/me/devices/"+other+"/connection-lease", "{}", second, 403); result["error"].(map[string]any)["code"] != "traffic_quota_exceeded" {
 		t.Fatal("expected the paid account quota to apply", result["error"])
+	}
+	if _, err := db.Exec(`UPDATE users SET monthly_quota_bytes=NULL WHERE id=$1`, me["id"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM connection_leases WHERE device_id=$1`, device); err != nil {
+		t.Fatal(err)
+	}
+	paidLeasePath := "/api/v1/me/devices/" + other + "/connection-lease"
+	fallback := call("PUT", paidLeasePath, `{"region":"HK"}`, second, 200)
+	if fallback["endpointId"] != japan || fallback["assignedRegion"] != "JP" {
+		t.Fatal("HK over quota did not assign the paid member a Japanese endpoint")
+	}
+	if _, err := db.Exec(`INSERT INTO device_node_credentials(device_id,endpoint_id,credential_ciphertext,key_version,status,managed)
+		VALUES($1,$2,'test','v1','active',true),($1,$3,'test','v1','active',true)`, other, japan, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if call("PUT", paidLeasePath, `{"region":"JP"}`, second, 200)["endpointId"] != japan {
+		t.Fatal("a direct Japan request should retain its region")
+	}
+	if _, err := db.Exec(`UPDATE nodes SET monthly_quota_bytes=NULL WHERE code='trial-fixture'`); err != nil {
+		t.Fatal(err)
+	}
+	if call("PUT", paidLeasePath, `{"region":"HK"}`, second, 200)["endpointId"] != endpoint {
+		t.Fatal("expected healthy HK to take new member connections again")
 	}
 	if _, err := db.Exec(`DELETE FROM subscriptions WHERE id=$1`, paidID); err != nil {
 		t.Fatal(err)

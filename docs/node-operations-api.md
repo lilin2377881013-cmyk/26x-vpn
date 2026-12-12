@@ -160,6 +160,16 @@ During an active 15-minute registration trial, both account-level limits are
 waived. Usage is still metered. The regional provisioner publishes the unlimited
 bandwidth rule before activating a trial credential. An active paid subscription
 takes precedence and uses the account's configured limits.
+
+New trial connections prefer Hong Kong and use Japan when Hong Kong has no
+eligible endpoint. The regional meter probes the VPN TCP port. Two consecutive
+failures exclude an endpoint from trial routing until a probe succeeds. Disabled
+endpoints and nodes at their configured monthly quota are also excluded.
+Discovery returns the assigned endpoint's actual region. When Hong Kong recovers,
+existing Japan sessions can finish there and new trial connections prefer Hong Kong.
+Paid members requesting Hong Kong also use Japan while all Hong Kong endpoints
+are unavailable or over quota. The allocator takes Japan's capacity lock and
+applies the member's usual limits. A request for Japan remains in Japan.
 Existing nodes without a collector writing daily totals cannot enforce quotas
 based on measured usage. Older leases without an assigned endpoint do not
 check a node quota.

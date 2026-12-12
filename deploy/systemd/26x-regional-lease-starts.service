@@ -1,0 +1,9 @@
+[Unit]
+Description=Provision regional credentials for users currently connecting
+After=postgresql.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/26x-node/lib/sync-regional-credentials.py --lease-starts
+TimeoutStartSec=180
+NoNewPrivileges=true

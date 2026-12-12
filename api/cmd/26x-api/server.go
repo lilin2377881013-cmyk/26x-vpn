@@ -685,9 +685,11 @@ func (s *server) writeClientNodes(w http.ResponseWriter, r *http.Request, rawDev
             ) END
 		WHERE n.status IN ('online', 'degraded')
 		AND CASE WHEN EXISTS(SELECT 1 FROM active_trial_users WHERE user_id=$2)
-			THEN n.code<>'hk-01' AND UPPER(n.region_code)='HK' AND e.protocol='vless_reality'
-                 AND NOT EXISTS (SELECT 1 FROM connection_leases l WHERE l.device_id=d.id
-                                 AND l.expires_at>now() AND l.endpoint_id IS DISTINCT FROM e.id)
+			THEN e.id IN (SELECT endpoint_id FROM available_trial_endpoints) AND
+				CASE WHEN EXISTS (SELECT 1 FROM connection_leases l JOIN available_trial_endpoints a ON a.endpoint_id=l.endpoint_id
+				                  WHERE l.device_id=d.id AND l.expires_at>now())
+				     THEN EXISTS (SELECT 1 FROM connection_leases l WHERE l.device_id=d.id AND l.endpoint_id=e.id AND l.expires_at>now())
+				     ELSE upper(n.region_code)=preferred_trial_region() END
 			ELSE NOT $5 OR e.id<>$4::uuid END
 		AND EXISTS (
 			SELECT 1 FROM subscriptions

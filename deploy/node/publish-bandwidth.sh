@@ -36,6 +36,7 @@ SSHPASS="$(cat "$state/.vault-$code")" sshpass -e ssh -T -o ConnectTimeout=6 \
      chmod 640 "$tmp"
      if ! cmp -s "$tmp" /etc/26x/bandwidth.json; then mv "$tmp" /etc/26x/bandwidth.json; fi' <<< "$config"
 if [[ -n "$trial_device" ]]; then
+    flock -u 9
     # Xray refreshes its policy on writes at most once per two seconds.
     sleep 2
 fi

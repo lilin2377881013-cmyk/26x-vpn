@@ -1,6 +1,9 @@
 [Unit]
 Description=Provision regional credentials for users currently connecting
 After=postgresql.service network-online.target
+# The timer can run ten healthy checks during a ten-second window.
+StartLimitIntervalSec=10s
+StartLimitBurst=12
 
 [Service]
 Type=oneshot

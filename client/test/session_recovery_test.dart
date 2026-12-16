@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:twentysixx_client/models.dart';
@@ -126,7 +127,226 @@ class _TestTunnel extends _Tunnel {
   }
 }
 
+class _WindowsTunnel extends _TestTunnel {
+  @override
+  bool get usesWindowsWorker => true;
+  bool workerAlive = false;
+  @override
+  bool get hasWindowsWorker => workerAlive;
+
+  @override
+  Future<void> connect(VpnNode node) async {
+    expect(workerAlive, isFalse, reason: 'old worker must exit before restart');
+    workerAlive = true;
+    await super.connect(node);
+  }
+
+  @override
+  Future<void> disconnect() async {
+    workerAlive = false;
+    await super.disconnect();
+  }
+
+  void fail({bool stillRunning = false}) {
+    workerAlive = stillRunning;
+    events.add(current = const TunnelSnapshot(TunnelState.error));
+  }
+}
+
+class _WindowsAccount extends _LeasedAccount {
+  bool offline = false;
+  int generation = 0;
+  final renewals = <String>[];
+  final released = <String>[];
+  Completer<void>? heartbeat;
+  ApiException? conflict;
+  int attempts = 0;
+
+  @override
+  Future<ConnectionLease> reserveConnection(
+    String deviceId, {
+    String? token,
+    String? region,
+  }) async {
+    if (token != null) {
+      renewals.add(token);
+      await heartbeat?.future;
+    } else {
+      attempts++;
+      if (conflict case final error?) {
+        conflict = null;
+        throw error;
+      }
+    }
+    if (offline) throw const ApiException('offline');
+    authorized = true;
+    return ConnectionLease(
+      deviceId,
+      token ?? 'lease-${++generation}',
+      leaseDuration,
+      endpointId: 'endpoint',
+    );
+  }
+
+  @override
+  Future<void> releaseConnection(ConnectionLease lease) async {
+    released.add(lease.token);
+    if (offline) throw const ApiException('offline');
+    await release.future;
+    if (lease.token == 'lease-$generation') authorized = false;
+  }
+}
+
 void main() {
+  group('Windows reconnect', () {
+    late _WindowsAccount api;
+    late _WindowsTunnel tunnel;
+
+    Future<void> start(WidgetTester tester, {bool holdRelease = false}) async {
+      api = _WindowsAccount();
+      if (!holdRelease) api.release.complete();
+      tunnel = _WindowsTunnel()..stopped.complete();
+      addTearDown(tunnel.events.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomeScreen(api: api, tunnel: tunnel),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('连接 VPN'));
+      await tester.pumpAndSettle();
+      expect(find.text('已连接'), findsOneWidget);
+    }
+
+    testWidgets('exit releases the slot and stops heartbeats', (tester) async {
+      await start(tester);
+      tunnel.fail();
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 31));
+      expect(api.renewals, isEmpty);
+      expect(api.released, ['lease-1']);
+      await tester.tap(find.text('连接 VPN'));
+      await tester.pumpAndSettle();
+      expect(find.text('已连接'), findsOneWidget);
+      expect(api.generation, 2);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('standby wall time expires the lease even when timers pause', (
+      tester,
+    ) async {
+      var wall = DateTime.utc(2026, 12, 16);
+      await withClock(Clock(() => wall), () async {
+        await start(tester);
+        wall = wall.add(const Duration(minutes: 4));
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+        expect(tunnel.workerAlive, isFalse);
+        expect(find.text('未连接'), findsOneWidget);
+        expect(api.renewals, isEmpty);
+        await tester.tap(find.text('连接 VPN'));
+        await tester.pumpAndSettle();
+        expect(find.text('已连接'), findsOneWidget);
+        expect(api.generation, 2);
+        await tester.pumpWidget(const SizedBox());
+      });
+    });
+
+    testWidgets('brief offline period and recovery keep the same live lease', (
+      tester,
+    ) async {
+      await start(tester);
+      api.offline = true;
+      await tester.pump(const Duration(seconds: 31));
+      api.offline = false;
+      await tester.pump(const Duration(seconds: 6));
+      expect(api.renewals, ['lease-1', 'lease-1']);
+      expect(api.released, isEmpty);
+      expect(find.text('已连接'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final code in [
+      'connection_releasing',
+      'device_already_connected',
+      'connection_limit_reached',
+    ]) {
+      testWidgets('reconnect treats $code according to the affected device', (
+        tester,
+      ) async {
+        await start(tester);
+        await tester.tap(find.text('断开连接'));
+        await tester.pumpAndSettle();
+        api.conflict = ApiException('limit', statusCode: 409, code: code);
+        await tester.tap(find.text('连接 VPN'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pumpAndSettle();
+        if (code == 'connection_limit_reached') {
+          expect(api.attempts, 2);
+          expect(find.text('limit'), findsOneWidget);
+          expect(tunnel.workerAlive, isFalse);
+        } else {
+          expect(api.attempts, 3);
+          expect(find.text('已连接'), findsOneWidget);
+        }
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('a lost release reply cannot block or clear the next lease', (
+      tester,
+    ) async {
+      await start(tester, holdRelease: true);
+      await tester.tap(find.text('断开连接'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('连接 VPN'));
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+      expect(find.text('已连接'), findsOneWidget);
+      api.release.complete();
+      await tester.pump(const Duration(seconds: 31));
+      expect(api.released, ['lease-1']);
+      expect(api.renewals, ['lease-2']);
+      expect(api.authorized, isTrue);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets(
+      'delayed heartbeat after sleep cannot resurrect the expired lease',
+      (tester) async {
+        await start(tester);
+        api.heartbeat = Completer<void>();
+        await tester.pump(const Duration(seconds: 31));
+        await tester.pump(const Duration(seconds: 65));
+        await tester.pumpAndSettle();
+        expect(find.text('未连接'), findsOneWidget);
+        await tester.tap(find.text('连接 VPN'));
+        await tester.pumpAndSettle();
+        api.heartbeat!.complete();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 31));
+        expect(api.renewals, ['lease-1', 'lease-2']);
+        expect(find.text('已连接'), findsOneWidget);
+        expect(find.textContaining('名额已失效'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets('retry cleans up a residual worker first', (tester) async {
+      await start(tester);
+      tunnel.fail(stillRunning: true);
+      await tester.pumpAndSettle();
+      expect(api.released, isEmpty);
+      await tester.tap(find.text('连接 VPN'));
+      await tester.pumpAndSettle();
+      expect(find.text('已连接'), findsOneWidget);
+      expect(api.released, ['lease-1']);
+      expect(api.generation, 2);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
   testWidgets(
     'connect fetches the assigned profile immediately and disconnect waits only for the tunnel',
     (tester) async {

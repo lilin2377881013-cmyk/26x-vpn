@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -29,8 +30,14 @@ Future<void> main() async {
       final dart = sdk == null
           ? 'dart'
           : '$sdk/bin/cache/dart-sdk/bin/${Platform.isWindows ? 'dart.exe' : 'dart'}';
+      final crashed = Completer<void>();
       final tunnel = WindowsTunnel(
-        onState: (_) {},
+        onState: (snapshot) {
+          if (snapshot['state'] == 'error' &&
+              snapshot['code'] == 'tunnel_data_failed') {
+            crashed.complete();
+          }
+        },
         startWorker: () async {
           final proc = await Process.start(dart, [fixture.path]);
           children.add(proc);
@@ -66,7 +73,13 @@ Future<void> main() async {
       );
       expect(await children.last.exitCode, isA<int>());
       expect((await tunnel.connect('normal'))['state'], 'connected');
+      expect(tunnel.hasWorker, isTrue);
+      expect(children.last.kill(), isTrue);
+      await crashed.future.timeout(const Duration(seconds: 5));
+      expect(tunnel.hasWorker, isFalse);
+      expect((await tunnel.connect('normal'))['state'], 'connected');
       expect((await tunnel.disconnect())['state'], 'disconnected');
+      expect(tunnel.hasWorker, isFalse);
     },
     timeout: const Timeout(Duration(seconds: 45)),
   );

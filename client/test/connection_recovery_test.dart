@@ -8,6 +8,32 @@ import 'package:twentysixx_client/services/connection_errors.dart';
 
 void main() {
   test(
+    'lease responses preserve the server conflict code for reconnect',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final api = ApiClient(baseUrl: 'http://127.0.0.1:${server.port}');
+      addTearDown(() async {
+        api.close();
+        await server.close(force: true);
+      });
+      server.listen((request) async {
+        await request.drain<void>();
+        request.response.statusCode = 409;
+        request.response.write('{"error":{"code":"connection_releasing"}}');
+        await request.response.close();
+      });
+      await expectLater(
+        api.reserveConnection('pc', region: 'HK'),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.statusCode, 'status', 409)
+              .having((e) => e.code, 'reason', 'connection_releasing'),
+        ),
+      );
+    },
+  );
+
+  test(
     'inline profiles need one request and older split responses still work',
     () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

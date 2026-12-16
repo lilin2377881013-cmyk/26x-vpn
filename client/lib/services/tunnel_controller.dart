@@ -34,6 +34,8 @@ class TunnelController {
 
   Stream<TunnelSnapshot> get changes => _changes.stream;
   TunnelSnapshot get current => _current;
+  bool get usesWindowsWorker => Platform.isWindows;
+  bool get hasWindowsWorker => usesWindowsWorker && _windows.hasWorker;
 
   Future<void> initialize() async {
     if (Platform.isWindows) {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' show Platform, Process;
 
+import 'package:clock/clock.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, MethodChannel;
@@ -30,6 +31,8 @@ class _HomeScreenState extends State<HomeScreen> {
   ConnectionLease? _lease;
   Timer? _renewal;
   Timer? _leaseExpiry;
+  Timer? _wakeCheck;
+  DateTime? _leaseDeadline;
   Future<bool>? _releaseInFlight;
   bool _leaseInvalid = false;
   Account? _account;
@@ -68,6 +71,14 @@ class _HomeScreenState extends State<HomeScreen> {
     _tunnelSubscription = widget.tunnel.changes.listen((value) {
       final previous = _tunnelState.state;
       if (mounted) setState(() => _tunnelState = value);
+      // Windows reports a worker crash as an error, not a disconnect. Only
+      // release after exit, never while a timed-out worker might still be live.
+      if (widget.tunnel.usesWindowsWorker &&
+          value.state == TunnelState.error &&
+          previous == TunnelState.connected &&
+          !widget.tunnel.hasWindowsWorker) {
+        unawaited(_releaseLease());
+      }
       if (value.state == TunnelState.disconnected &&
           previous != TunnelState.disconnected &&
           (_buttonAction != TunnelState.connecting ||
@@ -107,8 +118,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _trialTimer?.cancel();
-    _renewal?.cancel();
-    _leaseExpiry?.cancel();
+    _stopLeaseTimers();
     unawaited(_tunnelSubscription?.cancel() ?? Future<void>.value());
     _email.dispose();
     _password.dispose();
@@ -341,8 +351,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) {
         setState(() {
           _tab = 0;
-          _renewal?.cancel();
-          _leaseExpiry?.cancel();
+          _stopLeaseTimers();
           _leaseInvalid = true;
           _lease = null;
           _setAccount(null);
@@ -1612,6 +1621,15 @@ class _HomeScreenState extends State<HomeScreen> {
         }
         if (!mounted) return;
         _selectedNode = requested;
+      } else if (widget.tunnel.hasWindowsWorker) {
+        // A previous stop can time out. Reap only our own worker before
+        // touching its lease or asking the OS for another Wintun adapter.
+        await widget.tunnel.disconnect();
+        if (!mounted) return;
+        if (widget.tunnel.hasWindowsWorker ||
+            widget.tunnel.current.state != TunnelState.disconnected) {
+          throw const ApiException('隧道清理 [VPN-STOP-TIMEOUT]：旧连接未退出，请重试。');
+        }
       }
       // With leases, refresh the authorized profile after the slot is assigned.
       // Only reuse discovery flags for the same API session and device.
@@ -1642,20 +1660,38 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
       if (requiresLease) {
-        if (!await _releaseLease()) {
+        final previous = _lease;
+        final released = await _releaseLease();
+        if (!mounted || !_canConnect || device.id != _device?.id) return;
+        // The server atomically replaces this device's own token. A lost
+        // DELETE response cannot release the replacement or bypass admission.
+        if (!released &&
+            !(widget.tunnel.usesWindowsWorker &&
+                !widget.tunnel.hasWindowsWorker &&
+                identical(previous, _lease) &&
+                previous?.deviceId == device.id)) {
           throw const ApiException('上次连接名额尚未释放，请稍后重试。');
         }
-        final clock = Stopwatch()..start();
-        final lease = await api.reserveConnection(
+        final reservation = await _reserveSlot(
+          api,
           device.id,
-          region: regional ? region : null,
+          regional ? region : null,
         );
-        if (!mounted || !_canConnect) {
+        if (reservation == null) return;
+        final (lease, elapsed) = reservation;
+        if (!mounted ||
+            !_canConnect ||
+            api != widget.api ||
+            device.id != _device?.id ||
+            elapsed >= lease.validFor) {
           await api.releaseConnection(lease);
+          if (mounted && elapsed >= lease.validFor) {
+            setState(() => _message = '连接请求已过期，请重新连接。');
+          }
           return;
         }
         _leaseInvalid = false;
-        _trackLease(lease, clock.elapsed);
+        _trackLease(lease, elapsed);
         if (regional && lease.endpointId == null) {
           throw StateError('服务器未分配连接线路，请重试');
         }
@@ -1708,32 +1744,100 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _trackLease(ConnectionLease lease, Duration elapsed) {
-    _lease = lease;
+  Future<(ConnectionLease, Duration)?> _reserveSlot(
+    ApiClient api,
+    String deviceId,
+    String? region,
+  ) async {
+    // During revocation the API may briefly reject even our own device.
+    // Never retry a different device's slot limit, auth or quota rejection.
+    const waits = [1, 1, 2, 3, 4];
+    for (var attempt = 0; ; attempt++) {
+      if (!mounted ||
+          !_canConnect ||
+          widget.api != api ||
+          _device?.id != deviceId) {
+        return null;
+      }
+      final timer = Stopwatch()..start();
+      final started = clock.now();
+      try {
+        final lease = await api.reserveConnection(deviceId, region: region);
+        final wallElapsed = clock.now().difference(started);
+        final elapsed = timer.elapsed;
+        return (
+          lease,
+          mounted && widget.tunnel.usesWindowsWorker && wallElapsed > elapsed
+              ? wallElapsed
+              : elapsed,
+        );
+      } on ApiException catch (error) {
+        if (!mounted ||
+            !widget.tunnel.usesWindowsWorker ||
+            error.statusCode != 409 ||
+            !const {
+              'connection_releasing',
+              'device_already_connected',
+            }.contains(error.code) ||
+            attempt >= waits.length) {
+          rethrow;
+        }
+        await Future<void>.delayed(Duration(seconds: waits[attempt]));
+      }
+    }
+  }
+
+  void _stopLeaseTimers() {
     _renewal?.cancel();
     _leaseExpiry?.cancel();
+    _wakeCheck?.cancel();
+  }
+
+  bool get _leaseExpired =>
+      (_leaseAge?.elapsed ?? Duration.zero) >= _leaseRemaining ||
+      (_leaseDeadline != null && !clock.now().isBefore(_leaseDeadline!));
+
+  void _trackLease(ConnectionLease lease, Duration elapsed) {
+    _lease = lease;
+    _stopLeaseTimers();
     final remaining = lease.validFor - elapsed;
     _leaseRemaining = remaining;
     _leaseAge = Stopwatch()..start();
+    // Also check wall time after standby, when execution of Dart timers
+    // may have paused. A display turning off alone leaves a live lease alone.
+    if (widget.tunnel.usesWindowsWorker) {
+      _leaseDeadline = clock.now().add(remaining);
+      _wakeCheck = Timer.periodic(const Duration(seconds: 3), (_) {
+        if (_leaseExpired) unawaited(_leaseLost(lease));
+      });
+    }
     _leaseExpiry = Timer(remaining, () => unawaited(_leaseLost(lease)));
     _scheduleRenewal(lease, const Duration(seconds: 30));
   }
 
   void _scheduleRenewal(ConnectionLease lease, Duration delay) {
     _renewal = Timer(delay, () async {
-      final clock = Stopwatch()..start();
+      if (!mounted || _leaseInvalid || !identical(lease, _lease)) return;
+      if (_leaseDeadline != null && _leaseExpired) return _leaseLost(lease);
+      final timer = Stopwatch()..start();
       try {
         final next = await widget.api.reserveConnection(
           lease.deviceId,
           token: lease.token,
         );
         if (mounted && !_leaseInvalid && identical(lease, _lease)) {
-          _trackLease(next, clock.elapsed);
+          if (_leaseDeadline != null && _leaseExpired) {
+            await _leaseLost(lease);
+            return;
+          }
+          _trackLease(next, timer.elapsed);
         }
       } catch (error) {
         if (!mounted || _leaseInvalid || !identical(lease, _lease)) return;
         final status = error is ApiException ? error.statusCode : null;
-        if (status != null && status >= 400 && status < 500) {
+        final temporary =
+            widget.tunnel.usesWindowsWorker && (status == 408 || status == 429);
+        if (status != null && status >= 400 && status < 500 && !temporary) {
           await _leaseLost(lease);
         } else {
           _scheduleRenewal(lease, const Duration(seconds: 5));
@@ -1743,21 +1847,21 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _leaseLost(ConnectionLease lease) async {
-    if (_leaseInvalid || !identical(lease, _lease)) return;
+    if (!mounted || _leaseInvalid || !identical(lease, _lease)) return;
     _leaseInvalid = true;
-    _renewal?.cancel();
-    _leaseExpiry?.cancel();
+    _stopLeaseTimers();
     await widget.tunnel.disconnect();
+    if (!mounted || (_lease != null && !identical(lease, _lease))) return;
     if (widget.tunnel.current.state == TunnelState.disconnected) {
-      await _releaseLease();
+      unawaited(_releaseLease());
     }
-    if (mounted) {
-      setState(
-        () => _message = _trialPlan && !_usingTrial
-            ? '15 分钟试用已结束，可开通会员继续使用。'
-            : 'VPN 连接名额已失效，请重新连接。',
-      );
-    }
+    setState(
+      () => _message = _trialPlan && !_usingTrial
+          ? '15 分钟试用已结束，可开通会员继续使用。'
+          : widget.tunnel.usesWindowsWorker
+          ? '上次连接已过期，请在网络恢复后点击「连接 VPN」。'
+          : 'VPN 连接名额已失效，请重新连接。',
+    );
   }
 
   Future<bool> _releaseLease() async {
@@ -1766,14 +1870,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final lease = _lease;
     if (lease == null) return true;
     _leaseInvalid = true; // An in-flight heartbeat must not restart this lease.
-    if ((_leaseAge?.elapsed ?? Duration.zero) >= _leaseRemaining) {
+    _stopLeaseTimers();
+    if (_leaseExpired) {
       _lease = null;
-      _renewal?.cancel();
-      _leaseExpiry?.cancel();
       return true;
     }
-    _renewal?.cancel();
-    _leaseExpiry?.cancel();
     final release = widget.api
         .releaseConnection(lease)
         .timeout(const Duration(seconds: 5))

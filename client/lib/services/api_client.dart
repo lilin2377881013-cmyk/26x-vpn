@@ -11,9 +11,10 @@ import '../models.dart';
 import 'connection_errors.dart';
 
 class ApiException implements Exception {
-  const ApiException(this.message, {this.statusCode});
+  const ApiException(this.message, {this.statusCode, this.code});
   final String message;
   final int? statusCode;
+  final String? code;
 
   @override
   String toString() => message;
@@ -400,15 +401,19 @@ class ApiClient {
     if (result.statusCode != HttpStatus.ok) {
       final error = _decode(result.body)['error'];
       final code = error is Map ? error['code'] : null;
-      throw ApiException(switch (code) {
-        'traffic_quota_exceeded' => '本月流量额度已用完。',
-        'connection_limit_reached' => '已达到套餐同时在线上限，请先断开另一台设备。',
-        'device_already_connected' => '本机仍占用一个连接名额，请稍后重试。',
-        'connection_lease_expired' => '连接名额已失效，请重新连接。',
-        'connection_releasing' => '上次连接正在关闭，请稍后重试。',
-        'region_unavailable' => '该地区当前没有可分配服务器，请稍后重试或选择其他地区。',
-        _ => '暂时无法确认 VPN 连接名额。',
-      }, statusCode: result.statusCode);
+      throw ApiException(
+        switch (code) {
+          'traffic_quota_exceeded' => '本月流量额度已用完。',
+          'connection_limit_reached' => '已达到套餐同时在线上限，请先断开另一台设备。',
+          'device_already_connected' => '本机仍占用一个连接名额，请稍后重试。',
+          'connection_lease_expired' => '连接名额已失效，请重新连接。',
+          'connection_releasing' => '上次连接正在关闭，请稍后重试。',
+          'region_unavailable' => '该地区当前没有可分配服务器，请稍后重试或选择其他地区。',
+          _ => '暂时无法确认 VPN 连接名额。',
+        },
+        statusCode: result.statusCode,
+        code: code is String ? code : null,
+      );
     }
     final json = _decode(result.body);
     final issued = json['token'];

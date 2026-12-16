@@ -18,6 +18,9 @@ class WindowsTunnel {
   Future<Map<String, String>>? _stopping;
   Map<String, String> status = const {'state': 'disconnected'};
 
+  bool get hasWorker =>
+      _launch != null || _process != null || _stopping != null;
+
   static Future<Process> _startInstalledWorker() {
     final runtime = File(Platform.resolvedExecutable).parent;
     final engine = File('${runtime.path}\\26x-tunnel.exe');
@@ -25,7 +28,7 @@ class WindowsTunnel {
   }
 
   Future<Map<String, String>> connect(String config) async {
-    if (_launch != null || _process != null || _stopping != null) {
+    if (hasWorker) {
       return const {'code': 'tunnel_busy'};
     }
     final launch = _launch = _startWorker();
